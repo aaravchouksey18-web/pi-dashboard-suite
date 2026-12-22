@@ -1,0 +1,329 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * pimon — monitor the Pi (Raspberry Pi 4B) over SSH.
+ *
+ *   pimon            one-shot snapshot
+ *   pimon watch      live view with sparklines
+ *   pimon history    trend report over retained samples
+ *   pimon raw        machine-readable JSON
+ *
+ * Exit codes: 0 ok · 1 warn · 2 crit · 3 unreachable
+ */
+
+const fs = require('node:fs');
+const path = require('node:path');
+
+const { parse } = require('../lib/parse.js');
+const transport = require('../lib/transport.js');
+const { evaluate } = require('../lib/evaluate.js');
+const history = require('../lib/history.js');
+const render = require('../lib/render.js');
+
+const VERSION = '1.0.0';
+const EXIT = { ok: 0, warn: 1, crit: 2, unreachable: 3 };
+
+// ---------------------------------------------------------------- arg parsing
+function parseArgs(argv) {
+  const opts = {
+    command: 'snapshot',
+    host: transport.DEFAULT_HOST,
+    intervalMs: 3000,
+    hours: 24,
+    json: false,
+    compact: false,
+    noColor: false,
+    help: false,
+    version: false,
+  };
+
+  const rest = [];
+  for (let i = 0; i < argv.length; i++) {
+    const a = argv[i];
+    switch (a) {
+      case 'watch': case 'w': opts.command = 'watch'; break;
+      case 'history': case 'h': case 'hist': opts.command = 'history'; break;
+      case 'raw': opts.command = 'raw'; opts.json = true; break;
+      case 'daemon': case 'd': opts.command = 'daemon'; break;
+      case 'status-file': opts.command = 'status-file'; break;
+      case '--host': opts.host = argv[++i]; break;
+      case '-i': case '--interval': opts.intervalMs = Math.max(1, Number(argv[++i])) * 1000; break;
+      case '-H': case '--hours': opts.hours = Math.max(1, Number(argv[++i])); break;
+      case '--json': opts.json = true; break;
+      case '--compact': opts.compact = true; break;
+      case '--no-color': case '--no-colour': opts.noColor = true; break;
+      case '-h': case '--help': opts.help = true; break;
+      case '-v': case '--version': opts.version = true; break;
+      default:
+        if (a.startsWith('-')) die(`unknown flag: ${a}`);
+        rest.push(a);
+    }
+  }
+  if (rest.length && opts.command === 'snapshot') opts.command = rest[0];
+  return opts;
+}
+
+const die = (msg, code = 1) => { process.stderr.write(`pimon: ${msg}\n`); process.exit(code); };
+
+/**
+ * Exit with a code, but only once stdout has actually drained.
+ *
+ * process.exit() discards whatever is still sitting in an async stdout buffer.
+ * That is invisible on a TTY, where writes are synchronous, but on a pipe it
+ * silently truncates: `pimon history --json | jq` was losing everything past
+ * 64KB. Setting an exit code and returning lets the process end naturally
+ * once the write completes.
+ */
+function finish(code = 0) {
+  process.exitCode = code;
+}
+
+function usage() {
+  return `pimon ${VERSION} — Pi (Raspberry Pi 4B) monitor over SSH
+
+USAGE
+  pimon [snapshot]            one-shot health snapshot
+  pimon watch                 live view with sparklines (Ctrl-C to stop)
+  pimon history               trend report from retained samples
+  pimon raw                   machine-readable JSON
+  pimon daemon                poll in the background, publishing status.json
+  pimon status-file           print the path of the published status file
+
+OPTIONS
+  --host <alias>     SSH host/alias         (default: ${transport.DEFAULT_HOST}, env PIMON_HOST)
+  -i, --interval N   poll seconds           (default: 3)
+  -H, --hours N      history window hours   (default: 24)
+  --json             JSON output
+  --compact          single-line JSON
+  --no-color         disable ANSI color     (also honors NO_COLOR)
+
+EXIT CODES
+  0 ok   1 warn   2 crit   3 unreachable
+
+ENVIRONMENT
+  PIMON_HOST         default SSH alias
+  PIMON_STATUS_FILE  override the status file path
+`;
+}
+
+// ---------------------------------------------------------------- polling
+// `docker ps` costs ~145ms on the Pi — by far the priciest call — but container
+// lists change slowly. In watch mode we refresh them on this interval and reuse
+// the previous result in between, which keeps the common poll ~40% cheaper.
+const DOCKER_TTL_MS = 10_000;
+const dockerCache = { at: 0, containers: [], running: null };
+
+/** One collect -> parse -> evaluate -> record cycle. */
+async function pollOnce(opts, prev) {
+  const useCache = opts.command === 'watch'
+    && Date.now() - dockerCache.at < DOCKER_TTL_MS
+    && dockerCache.containers.length > 0;
+
+  const { stdout, ms, host } = await transport.run({ host: opts.host, skipDocker: useCache });
+  const snap = parse(stdout);
+
+  if (snap.dockerStale) {
+    snap.containers = dockerCache.containers;
+    snap.containersRunning = dockerCache.running;
+  } else {
+    dockerCache.at = Date.now();
+    dockerCache.containers = snap.containers;
+    dockerCache.running = snap.containersRunning;
+  }
+
+  const ev = evaluate(snap);
+  history.append(history.sample(snap, ev));
+
+  const out = { snap, ev, meta: { host, pollMs: ms, ts: Date.now() } };
+
+  // Network throughput needs two counter samples; null on the very first poll.
+  if (prev?.net && Number.isFinite(prev.net.rxBytes) && Number.isFinite(snap.net.rxBytes)) {
+    const dt = (Date.now() - prev.__t) / 1000;
+    if (dt > 0.2) {
+      out.meta.rxRate = (snap.net.rxBytes - prev.net.rxBytes) / dt;
+      out.meta.txRate = (snap.net.txBytes - prev.net.txBytes) / dt;
+    }
+  }
+  snap.__t = out.meta.ts;
+  return out;
+}
+
+const unreachableMessage = (err, host) =>
+  `\n${render.paint('crit', '■')} cannot reach ${host} over SSH\n  ${err.message}\n` +
+  render.c.dim('  check: the Pi is powered on, `ssh ' + host + '` works, and you are on the network/tailnet\n');
+
+// ---------------------------------------------------------------- commands
+async function cmdSnapshot(opts) {
+  try {
+    const { snap, ev, meta } = await pollOnce(opts);
+    if (opts.json) {
+      // raw output carries both the measurements and the verdict, so the menu
+      // bar widget and any script share one document to read.
+      process.stdout.write(JSON.stringify({
+        ...snap,
+        summary: ev.summary,
+        checks: ev.checks,
+      }, null, opts.compact ? 0 : 2) + '\n');
+    } else {
+      process.stdout.write(render.snapshot(snap, ev, meta) + '\n');
+    }
+    finish(EXIT[ev.worst] ?? 0);
+  } catch (err) {
+    if (opts.json) process.stdout.write(JSON.stringify({ error: err.message, host: opts.host }) + '\n');
+    else process.stderr.write(unreachableMessage(err, opts.host));
+    finish(EXIT.unreachable);
+  }
+}
+
+async function cmdWatch(opts) {
+  const tty = process.stdout.isTTY;
+  const series = {};
+  const cap = 240;
+  let prev = null;
+  let lastGood = null;
+  let stopping = false;
+
+  const push = (ev) => {
+    for (const k of ev.checks) {
+      if (k.numeric == null || !Number.isFinite(k.numeric)) continue;
+      (series[k.key] ||= []).push(k.numeric);
+      if (series[k.key].length > cap) series[k.key].shift();
+    }
+  };
+
+  const cleanup = () => { if (tty) process.stdout.write('\x1b[?25h'); };
+  process.on('SIGINT', () => { stopping = true; });
+  process.on('exit', cleanup);
+
+  if (tty) process.stdout.write('\x1b[?25l');
+
+  const draw = (text) => {
+    if (tty) process.stdout.write('\x1b[2J\x1b[H' + text + '\n');
+    else process.stdout.write(text + '\n\n');
+  };
+
+  let first = true;
+  while (!stopping) {
+    try {
+      const state = await pollOnce(opts, prev);
+      prev = state.snap;
+      lastGood = state;
+      push(state.ev);
+      draw(render.frame({ ...state, series, meta: { ...state.meta, intervalMs: opts.intervalMs } }));
+      first = false;
+    } catch (err) {
+      if (first) {
+        process.stderr.write(unreachableMessage(err, opts.host));
+        process.exit(EXIT.unreachable);
+      }
+      // Transient failure: keep the last good frame on screen, flag it, retry.
+      const banner = render.c.red(render.paint('crit', '■') + ' poll failed: ' + err.message);
+      if (lastGood) {
+        draw(render.frame({ ...lastGood, series, meta: { ...lastGood.meta, intervalMs: opts.intervalMs } }) + '\n' + banner);
+      } else {
+        draw(banner);
+      }
+    }
+    if (stopping) break;
+    await new Promise((r) => setTimeout(r, opts.intervalMs));
+  }
+  cleanup();
+  process.exit(0);
+}
+
+function cmdHistory(opts) {
+  history.prune();
+  const entries = history.readAll();
+  render.initColor(opts);
+  if (opts.json) {
+    process.stdout.write(JSON.stringify({ windowHours: opts.hours, samples: entries }, null, opts.compact ? 0 : 2) + '\n');
+  } else {
+    process.stdout.write(render.historyReport(entries, opts.hours) + '\n');
+  }
+  const latest = entries[entries.length - 1];
+  finish(latest?.worst === 'crit' ? EXIT.crit : latest?.worst === 'warn' ? EXIT.warn : 0);
+}
+
+// ---------------------------------------------------------------- daemon
+const statusFile = () => process.env.PIMON_STATUS_FILE
+  || path.join(history.stateDir(), 'status.json');
+
+/** Publish the latest reading for the menu bar widget to pick up.
+ * Written to a temp file and renamed, so a reader never sees a half-written
+ * document. */
+function publishStatus(snap, ev, meta) {
+  const file = statusFile();
+  const payload = JSON.stringify({
+    t: Date.now(),
+    host: meta.host,
+    pollMs: meta.pollMs,
+    ...snap,
+    summary: ev.summary,
+    checks: ev.checks,
+  });
+  const tmp = `${file}.${process.pid}.tmp`;
+  try {
+    fs.mkdirSync(path.dirname(file), { recursive: true, mode: 0o700 });
+    fs.writeFileSync(tmp, payload, {mode: 0o600});
+    fs.renameSync(tmp, file);
+  } catch (err) {
+    try { fs.unlinkSync(tmp); } catch { /* best effort */ }
+    process.stderr.write(`pimon: could not write ${file}: ${err.message}\n`);
+  }
+}
+
+/**
+ * Poll forever, publishing each reading to the status file.
+ *
+ * This exists so the menu bar widget never has to spawn a process: Hammerspoon
+ * would have to block its main thread on every refresh, and hs.task is not
+ * usable for background work. Reading a small local file is effectively free.
+ */
+async function cmdDaemon(opts) {
+  let stopping = false;
+  const stop = () => { stopping = true; };
+  process.on('SIGINT', stop);
+  process.on('SIGTERM', stop);
+
+  process.stderr.write(`pimon daemon: polling ${opts.host} every ${opts.intervalMs / 1000}s -> ${statusFile()}\n`);
+
+  while (!stopping) {
+    try {
+      const { snap, ev, meta } = await pollOnce(opts);
+      publishStatus(snap, ev, meta);
+    } catch (err) {
+      // Keep the daemon alive and the timestamp fresh: the widget distinguishes
+      // "the Pi is down" from "the collector has stopped".
+      publishStatus({ error: err.message, net: {} }, {
+        checks: [], worst: 'crit',
+        summary: { worst: 'crit', tempC: null, load: null, memPct: null, diskRoot: null,
+          throttle: 'unknown', uptimeSec: null, containers: 0, failedUnits: null },
+      }, { host: opts.host, pollMs: null });
+    }
+    if (stopping) break;
+    await new Promise((r) => setTimeout(r, opts.intervalMs));
+  }
+  process.exit(0);
+}
+
+// ---------------------------------------------------------------- main
+(async function main() {
+  const opts = parseArgs(process.argv.slice(2));
+
+  if (opts.help) { process.stdout.write(usage()); process.exit(0); }
+  if (opts.version) { process.stdout.write(`pimon ${VERSION}\n`); process.exit(0); }
+
+  render.initColor(opts);
+
+  switch (opts.command) {
+    case 'watch': return cmdWatch(opts);
+    case 'history': return cmdHistory(opts);
+    case 'daemon': return cmdDaemon(opts);
+    case 'status-file':
+      process.stdout.write(statusFile() + '\n');
+      return process.exit(0);
+    case 'raw':
+    case 'snapshot': return cmdSnapshot(opts);
+    default: die(`unknown command: ${opts.command}`);
+  }
+})();

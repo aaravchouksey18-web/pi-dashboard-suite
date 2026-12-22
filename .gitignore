@@ -1,0 +1,12 @@
+.DS_Store
+__pycache__/
+*.py[cod]
+*.log
+*.jsonl
+.env
+.env.*
+token
+*.pem
+*.key
+status.json
+node_modules/

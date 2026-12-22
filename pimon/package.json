@@ -1,0 +1,21 @@
+{
+  "name": "pimon",
+  "version": "1.0.0",
+  "description": "Monitor the Pi (Raspberry Pi 4B) over SSH \u2014 CLI, live TUI, and a macOS menu bar widget",
+  "bin": {
+    "pimon": "./bin/pimon"
+  },
+  "main": "lib/evaluate.js",
+  "scripts": {
+    "test": "node test/run.js && node test/cli.js",
+    "snapshot": "node bin/pimon",
+    "watch": "node bin/pimon watch",
+    "history": "node bin/pimon history"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "dependencies": {},
+  "private": true,
+  "license": "MIT"
+}
