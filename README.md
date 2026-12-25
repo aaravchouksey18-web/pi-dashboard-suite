@@ -2,6 +2,8 @@
 
 Three ways to check the same Raspberry Pi: on its terminal, from another machine over SSH, or in a browser. Each runs independently; none requires a cloud account.
 
+![Three independent interfaces: local terminal overview, remote snapshots and history, or private browser status.](docs/figures/interface-map.svg)
+
 | Interface | Runs on | Best for |
 | --- | --- | --- |
 | [PiDash](pidash/) | Raspberry Pi (or a local demo) | An interactive terminal overview of temperature, Wi-Fi signal, memory, storage and processes |
